@@ -47,6 +47,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSScreenCaptureUsageDescription</key><string>SnapRec needs screen access to take screenshots and record video.</string>
+    <key>NSMicrophoneUsageDescription</key><string>SnapRec records your microphone together with computer audio in MP4 and WebM videos.</string>
 </dict>
 </plist>
 EOF

@@ -89,8 +89,6 @@ pub struct Config {
     pub half_resolution: bool,
     pub capture_cursor: bool,
     pub minimize_on_record: bool,
-    /// Record computer / application audio (MP4 / WebM only)
-    pub record_audio: bool,
     /// Record the entire screen; when false, ask for an area each time
     pub full_screen: bool,
     pub display_id: Option<u32>,
@@ -114,7 +112,6 @@ impl Default for Config {
             half_resolution: false,
             capture_cursor: true,
             minimize_on_record: true,
-            record_audio: true,
             full_screen: true,
             display_id: None,
             hotkeys: crate::actions::Action::ALL

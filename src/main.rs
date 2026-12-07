@@ -173,6 +173,8 @@ impl App {
         ctx.style_mut(|s| s.spacing.item_spacing = Vec2::new(8.0, 6.0));
 
         let mut cfg = Config::load();
+        // Audio is no longer optional: drop the old toggle's shortcut.
+        cfg.hotkeys.remove("toggle_audio");
         for a in Action::ALL {
             cfg.hotkeys
                 .entry(a.id().to_string())
@@ -181,7 +183,7 @@ impl App {
         let launch_at_login = autostart::is_enabled();
 
         // Menu bar icon + event forwarding
-        let tray = match tray::Tray::new(cfg.record_audio, cfg.full_screen, launch_at_login) {
+        let tray = match tray::Tray::new(cfg.full_screen, launch_at_login) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("tray error: {e}");
@@ -346,17 +348,6 @@ impl App {
             Action::RecordFullScreen => self.begin_recording(ctx, true),
             Action::RecordRegion => self.begin_recording(ctx, false),
             Action::RestartRecording => self.restart_recording(ctx),
-            Action::ToggleAudio => {
-                self.cfg.record_audio = !self.cfg.record_audio;
-                self.cfg.save();
-                if let Some(t) = &self.tray {
-                    t.set_audio(self.cfg.record_audio);
-                }
-                self.status = format!(
-                    "Computer audio {} (applies to the next recording)",
-                    if self.cfg.record_audio { "on" } else { "off" }
-                );
-            }
             Action::ShowWindow => self.show_window(ctx),
             Action::OpenScreenshots => open_path(&self.cfg.image_dir),
             Action::OpenRecordings => open_path(&self.cfg.video_dir),
@@ -373,7 +364,6 @@ impl App {
             return;
         }
         match id {
-            tray::ID_AUDIO => self.run_action(Action::ToggleAudio, ctx),
             tray::ID_FULL => {
                 self.cfg.full_screen = !self.cfg.full_screen;
                 self.cfg.save();
@@ -934,14 +924,7 @@ impl App {
                 ui.end_row();
 
                 ui.label("Audio");
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut self.cfg.record_audio, "Record computer & app audio").changed() {
-                        if let Some(t) = &self.tray {
-                            t.set_audio(self.cfg.record_audio);
-                        }
-                    }
-                    ui.weak("(not included in GIFs)");
-                });
+                ui.weak("MP4 / WebM always include microphone + computer audio; GIFs are silent");
                 ui.end_row();
 
                 ui.label("Options");

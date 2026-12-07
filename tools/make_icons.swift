@@ -12,9 +12,9 @@ try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirecto
 let black = CGColor(gray: 0.05, alpha: 1)
 let white = CGColor(gray: 1, alpha: 1)
 
-// Panda face designed on a 100x100 canvas, y pointing down.
-let head = CGRect(x: 9, y: 20, width: 82, height: 74)
-let ears = [CGRect(x: 6, y: 6, width: 30, height: 30), CGRect(x: 64, y: 6, width: 30, height: 30)]
+// Panda face designed on a 100x100 canvas, y pointing down: one big round
+// face (no ears) filling the canvas.
+let head = CGRect(x: 3, y: 3, width: 94, height: 94)
 let eyeCenters = [CGPoint(x: 33, y: 54), CGPoint(x: 67, y: 54)]
 
 func ellipse(center c: CGPoint, w: CGFloat, h: CGFloat, angle: CGFloat) -> CGPath {
@@ -29,15 +29,18 @@ struct PandaStyle {
 }
 
 func drawPanda(_ ctx: CGContext, _ s: PandaStyle) {
-    // ears
-    ctx.setFillColor(black)
-    for e in ears { ctx.fillEllipse(in: e) }
     // head
     ctx.setFillColor(white)
     ctx.fillEllipse(in: head)
     ctx.setStrokeColor(black)
     ctx.setLineWidth(s.outline)
     ctx.strokeEllipse(in: head.insetBy(dx: s.outline / 2, dy: s.outline / 2))
+    // Features were drawn for the old, lower head: center and enlarge them on the round face.
+    ctx.saveGState()
+    defer { ctx.restoreGState() }
+    ctx.translateBy(x: 50, y: 50)
+    ctx.scaleBy(x: 1.12, y: 1.12)
+    ctx.translateBy(x: -50, y: -60)
     // eye patches, tilted like a panda's
     ctx.setFillColor(black)
     for (i, c) in eyeCenters.enumerated() {
