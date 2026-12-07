@@ -1,5 +1,5 @@
 //! Screen recording via the bundled `snaprec-helper` (ScreenCaptureKit).
-//! Video (+ optional computer audio) is written straight to disk as an MP4
+//! Video (+ microphone and computer audio, except for GIFs) is written straight to disk as an MP4
 //! (finalized when recording stops), so recordings have no length limit.
 //! WebM and GIF files are converted from that MP4 with ffmpeg when recording stops.
 use crate::config::{Config, GifQuality, VideoFormat};
@@ -231,7 +231,8 @@ pub fn start(
     if let Some(r) = region {
         cmd.args(["--rect", &format!("{},{},{},{}", r.x, r.y, r.w, r.h)]);
     }
-    if cfg.record_audio && spec.format != VideoFormat::Gif {
+    // Videos always carry microphone + computer audio; GIFs have no sound.
+    if spec.format != VideoFormat::Gif {
         cmd.arg("--audio");
     }
     if !cfg.capture_cursor {

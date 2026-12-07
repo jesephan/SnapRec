@@ -9,7 +9,8 @@
 //   snaprec-helper record --out FILE [--display ID] [--rect x,y,w,h] [--audio]
 //                         [--no-cursor] [--fps N] [--half] [--exclude-bundle ID]
 //
-// `record` streams H.264/HEVC + AAC straight to disk
+// `record` streams H.264/HEVC + AAC straight to disk (--audio = computer audio
+// + microphone, mixed into one track when recording stops)
 // until it reads "q" or EOF on stdin, or gets SIGINT/SIGTERM.
 import AppKit
 import AVFoundation
@@ -141,18 +142,40 @@ func describe(_ error: Error?) -> String {
     return s
 }
 
-final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
+func aacSettings(channels: Int) -> [String: Any] {
+    [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000,
+     AVNumberOfChannelsKey: channels, AVEncoderBitRateKey: channels == 1 ? 96_000 : 192_000]
+}
+
+func warn(_ msg: String) {
+    FileHandle.standardError.write(("warning: " + msg + "\n").data(using: .utf8)!)
+}
+
+final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    let out: URL
+    /// Raw capture (video + system audio track + mic track); mixed into `out` on stop.
+    let rawURL: URL
     let writer: AVAssetWriter
     let videoIn: AVAssetWriterInput
-    let audioIn: AVAssetWriterInput?
+    let systemIn: AVAssetWriterInput?
+    let micIn: AVAssetWriterInput?
     let queue = DispatchQueue(label: "snaprec.capture")
     var stream: SCStream?
+    /// Microphone capture on macOS 13/14 (ScreenCaptureKit captures the mic itself on 15+).
+    var micSession: AVCaptureSession?
     var started = false
     var finished = false
+    var systemSamples = 0
+    var micSamples = 0
 
-    init(out: URL, width: Int, height: Int, fps: Int, audio: Bool) throws {
+    init(out: URL, width: Int, height: Int, fps: Int, systemAudio: Bool, mic: Bool) throws {
+        self.out = out
+        rawURL = out.deletingLastPathComponent()
+            .appendingPathComponent(".\(out.deletingPathExtension().lastPathComponent).snaprec-raw.mp4")
         try? FileManager.default.removeItem(at: out)
-        writer = try AVAssetWriter(outputURL: out, fileType: .mp4)
+        try? FileManager.default.removeItem(at: rawURL)
+        let w = try AVAssetWriter(outputURL: rawURL, fileType: .mp4)
+        writer = w
         // No movieFragmentInterval: when the screen is still, ScreenCaptureKit sends
         // no frames, and a fragment boundary with no video makes finishWriting fail
         // (-11800 / -16341), leaving only the first fragment (~5 s) playable.
@@ -162,6 +185,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: fps,
             AVVideoMaxKeyFrameIntervalKey: fps * 2,
+            // No B-frames: keeps media time == movie time, so mixAudioTracks can
+            // copy the video as-is and stay in sync with the mixed audio.
+            AVVideoAllowFrameReorderingKey: false,
         ]
         if !useHEVC { compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel }
         videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -172,19 +198,20 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         ])
         videoIn.expectsMediaDataInRealTime = true
         writer.add(videoIn)
-        if audio {
-            let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 48000,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 192_000,
-            ])
+        func audioInput(channels: Int) -> AVAssetWriterInput {
+            let a = AVAssetWriterInput(mediaType: .audio, outputSettings: aacSettings(channels: channels))
             a.expectsMediaDataInRealTime = true
-            writer.add(a)
-            audioIn = a
-        } else {
-            audioIn = nil
+            w.add(a)
+            return a
         }
+        systemIn = systemAudio ? audioInput(channels: 2) : nil
+        micIn = mic ? audioInput(channels: 1) : nil
+    }
+
+    func append(_ sb: CMSampleBuffer, to input: AVAssetWriterInput?, count: inout Int) {
+        guard started, let a = input, a.isReadyForMoreMediaData,
+              CMSampleBufferGetNumSamples(sb) > 0 else { return }
+        if a.append(sb) { count += 1 }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -205,10 +232,18 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             if videoIn.isReadyForMoreMediaData { videoIn.append(sb) }
         case .audio:
-            if started, let a = audioIn, a.isReadyForMoreMediaData { a.append(sb) }
-        @unknown default:
-            break
+            append(sb, to: systemIn, count: &systemSamples)
+        default:
+            if #available(macOS 15.0, *), type == .microphone {
+                append(sb, to: micIn, count: &micSamples)
+            }
         }
+    }
+
+    // Microphone samples from AVCaptureSession (macOS 13/14)
+    func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard sb.isValid, !finished else { return }
+        append(sb, to: micIn, count: &micSamples)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -218,19 +253,118 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() async {
         if let s = stream { try? await s.stopCapture() }
+        micSession?.stopRunning()
         queue.sync { finished = true }
         guard started else {
+            try? FileManager.default.removeItem(at: rawURL)
             fail("No frames were captured (check Screen Recording permission).", 4)
         }
         // End at "now" (same host clock as the capture timestamps) so a still
         // screen at the end isn't cut off at the last changed frame.
         writer.endSession(atSourceTime: CMClockGetTime(CMClockGetHostTimeClock()))
         videoIn.markAsFinished()
-        audioIn?.markAsFinished()
+        systemIn?.markAsFinished()
+        micIn?.markAsFinished()
         await writer.finishWriting()
         if writer.status != .completed {
+            try? FileManager.default.moveItem(at: rawURL, to: out)
             fail("Finalizing failed: \(describe(writer.error))", 5)
         }
+        FileHandle.standardError.write("audio buffers: computer \(systemSamples), microphone \(micSamples)\n".data(using: .utf8)!)
+        // Mic and computer audio are separate tracks; most players only play the
+        // first, so mix them into one. If mixing fails keep the raw file.
+        if systemSamples > 0 && micSamples > 0 {
+            do {
+                try await mixAudioTracks(from: rawURL, to: out)
+                try? FileManager.default.removeItem(at: rawURL)
+                return
+            } catch {
+                warn("could not mix microphone and computer audio: \(error.localizedDescription)")
+                try? FileManager.default.removeItem(at: out)
+            }
+        }
+        do {
+            try FileManager.default.moveItem(at: rawURL, to: out)
+        } catch {
+            fail("Could not save recording: \(error.localizedDescription)", 5)
+        }
+    }
+}
+
+struct MixError: LocalizedError {
+    let errorDescription: String?
+    init(_ s: String) { errorDescription = s }
+}
+
+/// Copies the video track as-is and mixes every audio track into one stereo AAC track.
+func mixAudioTracks(from src: URL, to dst: URL) async throws {
+    let asset = AVURLAsset(url: src)
+    guard let vTrack = try await asset.loadTracks(withMediaType: .video).first else { throw MixError("no video track") }
+    let aTracks = try await asset.loadTracks(withMediaType: .audio)
+    guard !aTracks.isEmpty else { throw MixError("no audio tracks") }
+
+    let reader = try AVAssetReader(asset: asset)
+    let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+    vOut.alwaysCopiesSampleData = false
+    let aOut = AVAssetReaderAudioMixOutput(audioTracks: aTracks, audioSettings: [
+        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+        AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+        AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+    ])
+    guard reader.canAdd(vOut), reader.canAdd(aOut) else { throw MixError("cannot read tracks") }
+    reader.add(vOut)
+    reader.add(aOut)
+
+    try? FileManager.default.removeItem(at: dst)
+    let writer = try AVAssetWriter(outputURL: dst, fileType: .mp4)
+    let hint = try await vTrack.load(.formatDescriptions).first
+    let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: hint)
+    vIn.transform = try await vTrack.load(.preferredTransform)
+    let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: aacSettings(channels: 2))
+    writer.add(vIn)
+    writer.add(aIn)
+
+    let duration = try await asset.load(.duration)
+    guard reader.startReading() else { throw MixError("reader: \(describe(reader.error))") }
+    guard writer.startWriting() else { throw MixError("writer: \(describe(writer.error))") }
+    writer.startSession(atSourceTime: .zero)
+
+    // Feed both inputs at once (the writer interleaves them) until each source runs dry.
+    let group = DispatchGroup()
+    func pump(_ output: AVAssetReaderOutput, _ input: AVAssetWriterInput, label: String) {
+        group.enter()
+        var done = false
+        input.requestMediaDataWhenReady(on: DispatchQueue(label: "snaprec.mix.\(label)")) {
+            while !done && input.isReadyForMoreMediaData {
+                if let sb = output.copyNextSampleBuffer() {
+                    // Skip the reader's empty marker buffers (edit boundaries).
+                    if CMSampleBufferGetNumSamples(sb) == 0 { continue }
+                    if input.append(sb) { continue }
+                }
+                input.markAsFinished()
+                done = true
+                group.leave()
+            }
+        }
+    }
+    pump(vOut, vIn, label: "video")
+    pump(aOut, aIn, label: "audio")
+    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+        group.notify(queue: .global()) { c.resume() }
+    }
+
+    if reader.status == .failed { writer.cancelWriting(); throw MixError("reader: \(describe(reader.error))") }
+    writer.endSession(atSourceTime: duration)
+    await writer.finishWriting()
+    if writer.status != .completed { throw MixError("writer: \(describe(writer.error))") }
+}
+
+/// Asks for microphone access if needed. False if the user said no (or earlier refused).
+func microphoneAllowed() async -> Bool {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: return true
+    case .notDetermined: return await AVCaptureDevice.requestAccess(for: .audio)
+    default: return false
     }
 }
 
@@ -305,20 +439,43 @@ func record(_ args: [String]) {
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
             cfg.queueDepth = 6
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            // Videos record computer/app audio and the microphone. Without mic
+            // permission the recording still goes ahead with computer audio only.
+            var mic = false
             if audio {
                 cfg.capturesAudio = true
                 cfg.sampleRate = 48000
                 cfg.channelCount = 2
                 cfg.excludesCurrentProcessAudio = true
+                mic = await microphoneAllowed()
+                if !mic {
+                    warn("microphone access denied: recording computer audio only. Allow SnapRec in System Settings → Privacy & Security → Microphone.")
+                }
+                if mic, #available(macOS 15.0, *) { cfg.captureMicrophone = true }
             }
 
-            let rec = try Recorder(out: URL(fileURLWithPath: outPath), width: w, height: h, fps: fps, audio: audio)
+            let rec = try Recorder(out: URL(fileURLWithPath: outPath), width: w, height: h, fps: fps,
+                                   systemAudio: audio, mic: mic)
             let stream = SCStream(filter: filter, configuration: cfg, delegate: rec)
             try stream.addStreamOutput(rec, type: .screen, sampleHandlerQueue: rec.queue)
             if audio { try stream.addStreamOutput(rec, type: .audio, sampleHandlerQueue: rec.queue) }
+            if mic {
+                if #available(macOS 15.0, *) {
+                    try stream.addStreamOutput(rec, type: .microphone, sampleHandlerQueue: rec.queue)
+                } else if let dev = AVCaptureDevice.default(for: .audio) {
+                    let session = AVCaptureSession()
+                    let input = try AVCaptureDeviceInput(device: dev)
+                    let output = AVCaptureAudioDataOutput()
+                    output.setSampleBufferDelegate(rec, queue: rec.queue)
+                    if session.canAddInput(input) { session.addInput(input) }
+                    if session.canAddOutput(output) { session.addOutput(output) }
+                    rec.micSession = session
+                }
+            }
             rec.stream = stream
             recorder = rec
             try await stream.startCapture()
+            rec.micSession?.startRunning()
         } catch {
             fail("Could not start recording: \(error.localizedDescription)", 6)
         }
